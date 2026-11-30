@@ -982,13 +982,23 @@ function cleanTombstones(){
   if(dirty)saveCloudMeta();
 }
 loadCloud();loadCloudMeta();
+function normalizeCloudUrl(u){
+  u=String(u||'').trim().replace(/\/+$/,'');
+  if(!u)return'';
+  if(/^https:\/\/[a-z0-9-]+\.supabase\.co$/i.test(u))return u;
+  const m=u.match(/\/dashboard\/project\/([a-z0-9-]+)/i);
+  if(m)return 'https://'+m[1]+'.supabase.co';
+  if(/^[a-z0-9-]{20,}$/i.test(u))return 'https://'+u+'.supabase.co';
+  return u;
+}
+function cloudUrlLooksWrong(u){return !/\.supabase\.co$/i.test(String(u||''));}
 function loadCloud(){
   try{
     const raw=localStorage.getItem(CLOUD_KEY);
     if(raw){
       const d=JSON.parse(raw);
       Cloud.configured=!!(d.url&&d.anonKey);
-      Cloud.url=d.url||'';Cloud.anonKey=d.anonKey||'';Cloud.email=d.email||'';
+      Cloud.url=normalizeCloudUrl(d.url||'');Cloud.anonKey=d.anonKey||'';Cloud.email=d.email||'';
       Cloud.refreshToken=d.refreshToken||'';Cloud.accessToken=d.accessToken||'';Cloud.uid=d.uid||'';
       if(Cloud.refreshToken&&Cloud.state!=='error')Cloud.state='session';
     }
@@ -1244,6 +1254,8 @@ async function cloudLoginFlow(){
       }
     }else if(/email not confirmed/i.test(msg)){
       toast('该邮箱尚未确认：请打开 '+email+' 的收件箱，点击 Supabase 发送的确认链接后再回来登录','error');
+    }else if(cloudUrlLooksWrong(Cloud.url)){
+      toast('项目 URL 填错了：当前是「'+Cloud.url+'」。请在云同步设置里重新配置，填 https://xxxx.supabase.co 格式的 API 地址','error');
     }else if(/failed to fetch|networkerror|load failed|timeout|aborted|unexpected end/i.test(msg)){
       toast('无法连接 Supabase 服务器：请检查网络（部分网络需科学上网），或稍后重试','error');
     }else if(/invalid api key|invalidapikey|api key/i.test(msg)){
@@ -1293,9 +1305,11 @@ function openCloudModal(){
   showModal();
   if(!Cloud.configured){
     $('#cl-save').onclick=()=>{
-      const u=$('#cl-url').value.trim().replace(/\/+$/,'');
+      const rawU=$('#cl-url').value.trim().replace(/\/+$/,'');
+      const u=normalizeCloudUrl(rawU);
       const k=$('#cl-key').value.trim();
       if(!u||!k){toast('请填写 URL 和 Key','error');return;}
+      if(cloudUrlLooksWrong(u)){toast('项目 URL 不对：应填 https://xxxx.supabase.co（在 Supabase → Project Settings → API Keys 页面顶部复制 Project URL），不要复制浏览器地址栏里的后台网页地址','error');return;}
       Cloud.url=u;Cloud.anonKey=k;Cloud.configured=true;Cloud.lastError='';
       saveCloud();updateCloudDot();toast('配置已保存');
       openCloudModal();
