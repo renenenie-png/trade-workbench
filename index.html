@@ -941,6 +941,49 @@ function autoFollowDue(c){
 /* ==================== 云同步（Supabase REST，无需 SDK） ==================== */
 // 数据存两处：本机 localStorage（离线可用）+ 云端数据库（多设备同步）。
 // 保存到本地后 2.5 秒自动推送云端；登录/同步时以云端为准拉取。
+const SQL_FIX=`-- 外贸工作台 · 云端建表与授权修复（可重复运行，不会删除任何数据）
+-- 用法：Supabase 左侧 SQL Editor → New query → 全选粘贴 → 点 Run
+-- 成功标志：Success. No rows returned
+
+CREATE TABLE IF NOT EXISTS public.customers (id TEXT PRIMARY KEY, user_id UUID NOT NULL DEFAULT auth.uid(), data JSONB NOT NULL DEFAULT '{}'::jsonb);
+CREATE TABLE IF NOT EXISTS public.followups (id TEXT PRIMARY KEY, user_id UUID NOT NULL DEFAULT auth.uid(), data JSONB NOT NULL DEFAULT '{}'::jsonb);
+CREATE TABLE IF NOT EXISTS public.orders (id TEXT PRIMARY KEY, user_id UUID NOT NULL DEFAULT auth.uid(), data JSONB NOT NULL DEFAULT '{}'::jsonb);
+CREATE TABLE IF NOT EXISTS public.templates (id TEXT PRIMARY KEY, user_id UUID NOT NULL DEFAULT auth.uid(), data JSONB NOT NULL DEFAULT '{}'::jsonb);
+CREATE TABLE IF NOT EXISTS public.tasks (id TEXT PRIMARY KEY, user_id UUID NOT NULL DEFAULT auth.uid(), data JSONB NOT NULL DEFAULT '{}'::jsonb);
+CREATE TABLE IF NOT EXISTS public.aftersales (id TEXT PRIMARY KEY, user_id UUID NOT NULL DEFAULT auth.uid(), data JSONB NOT NULL DEFAULT '{}'::jsonb);
+CREATE TABLE IF NOT EXISTS public.urgents (id TEXT PRIMARY KEY, user_id UUID NOT NULL DEFAULT auth.uid(), data JSONB NOT NULL DEFAULT '{}'::jsonb);
+
+GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
+GRANT ALL ON public.customers TO anon, authenticated, service_role;
+GRANT ALL ON public.followups TO anon, authenticated, service_role;
+GRANT ALL ON public.orders TO anon, authenticated, service_role;
+GRANT ALL ON public.templates TO anon, authenticated, service_role;
+GRANT ALL ON public.tasks TO anon, authenticated, service_role;
+GRANT ALL ON public.aftersales TO anon, authenticated, service_role;
+GRANT ALL ON public.urgents TO anon, authenticated, service_role;
+
+DO $$
+DECLARE
+  t TEXT;
+  tables TEXT[] := ARRAY['customers','followups','orders','templates','tasks','aftersales','urgents'];
+BEGIN
+  FOREACH t IN ARRAY tables LOOP
+    EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY;', t);
+    EXECUTE format('DROP POLICY IF EXISTS own_%I ON public.%I;', t, t);
+    EXECUTE format('CREATE POLICY own_%I ON public.%I FOR ALL TO authenticated USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);', t, t);
+  END LOOP;
+END $$;
+`;
+function copyCloudSQL(){
+  const ok=()=>toast('已复制修复 SQL ✓ 请到 Supabase → SQL Editor → 粘贴 → 点 Run，运行后回来点「退出登录」再重新登录');
+  const fallback=()=>{try{
+    const ta=document.createElement('textarea');ta.value=SQL_FIX;ta.style.position='fixed';ta.style.opacity='0';
+    document.body.appendChild(ta);ta.select();document.execCommand('copy');ta.remove();ok();
+  }catch(e){toast('复制失败，请手动打开文件 supabase_fix_grant.sql 全选复制','error');}};
+  if(navigator.clipboard&&navigator.clipboard.writeText){
+    navigator.clipboard.writeText(SQL_FIX).then(ok).catch(fallback);
+  }else fallback();
+}
 const CLOUD_KEY='trade_crm_cloud_v1';
 const CLOUD_TABLES=['customers','followups','orders','templates','tasks','aftersales','urgents'];
 let Cloud={configured:false,url:'',anonKey:'',email:'',refreshToken:'',accessToken:'',uid:'',state:'off',lastError:'',syncing:false,pushTimer:null,pushPending:false};
@@ -984,6 +1027,7 @@ function cleanTombstones(){
 loadCloud();loadCloudMeta();
 function normalizeCloudUrl(u){
   u=String(u||'').trim().replace(/\/+$/,'');
+  u=u.replace(/^(https?:\/)\/+/i,'$1/');
   if(!u)return'';
   if(/^https:\/\/[a-z0-9-]+\.supabase\.co$/i.test(u))return u;
   const m=u.match(/\/dashboard\/project\/([a-z0-9-]+)/i);
@@ -991,6 +1035,7 @@ function normalizeCloudUrl(u){
   if(/^[a-z0-9-]{20,}$/i.test(u))return 'https://'+u+'.supabase.co';
   return u;
 }
+
 function cloudUrlLooksWrong(u){return !/\.supabase\.co$/i.test(String(u||''));}
 function loadCloud(){
   try{
@@ -1092,29 +1137,44 @@ function cloudLogout(){
   saveCloud();updateCloudDot();
   toast('已退出登录，本机数据不受影响');
 }
+function cloudErrFromResp(status,body,table,action){
+  let msg='';
+  try{const j=JSON.parse(body);msg=j.message||j.hint||j.error_description||j.msg||'';}catch(e){msg=String(body||'').slice(0,160);}
+  const low=(String(msg)+' '+status).toLowerCase();
+  if(status===403||/42501|permission denied|insufficient_privilege/i.test(low))
+    return new Error(action+' '+table+' 被拒绝（HTTP 403）：云端数据表未授权。请在 Supabase → SQL Editor 运行「云同步设置」里可一键复制的《建表与授权修复 SQL》一次，然后回到工作台点「退出登录 → 重新登录」再同步。本机数据完全不受影响。');
+  if(status===404||/does not exist|pgrst205|could not find the table|relation/i.test(low))
+    return new Error(action+' '+table+' 失败（HTTP 404）：云端还没有建表。请在 Supabase → SQL Editor 运行「云同步设置」里可一键复制的《建表与授权修复 SQL》。');
+  if(status===401||/invalid api key|jwt|token/i.test(low))
+    return new Error(action+' '+table+' 失败（HTTP 401）：登录已过期或 Key 无效，请在云同步设置里重新配置并登录。');
+  return new Error(action+' '+table+' 失败 (HTTP '+status+')'+(msg?'：'+String(msg).slice(0,120):''));
+}
 async function cloudGetRows(table){
   await ensureToken();
   const res=await fetch(Cloud.url+'/rest/v1/'+table+'?select=data',{
     headers:{apikey:Cloud.anonKey,Authorization:'Bearer '+Cloud.accessToken}
   });
-  if(!res.ok)throw new Error('拉取 '+table+' 失败 (HTTP '+res.status+')');
+  if(!res.ok){let b='';try{b=await res.text();}catch(e){}throw cloudErrFromResp(res.status,b,table,'拉取');}
   const rows=await res.json();
   return Array.isArray(rows)?rows.map(r=>r.data):[];
 }
+
 async function cloudReplaceTable(table,rows){
   await ensureToken();
-  await fetch(Cloud.url+'/rest/v1/'+table+'?id=not.is.null',{
+  const del=await fetch(Cloud.url+'/rest/v1/'+table+'?id=not.is.null',{
     method:'DELETE',
     headers:{apikey:Cloud.anonKey,Authorization:'Bearer '+Cloud.accessToken}
   });
+  if(!del.ok){let b='';try{b=await del.text();}catch(e){}throw cloudErrFromResp(del.status,b,table,'清空');}
   if(!rows.length)return;
   const res=await fetch(Cloud.url+'/rest/v1/'+table,{
     method:'POST',
     headers:{apikey:Cloud.anonKey,Authorization:'Bearer '+Cloud.accessToken,'Content-Type':'application/json','Prefer':'return=minimal'},
     body:JSON.stringify(rows.map(data=>({id:String(data.id||uid()),data:data})))
   });
-  if(!res.ok)throw new Error('写入 '+table+' 失败 (HTTP '+res.status+')');
+  if(!res.ok){let b='';try{b=await res.text();}catch(e){}throw cloudErrFromResp(res.status,b,table,'写入');}
 }
+
 async function cloudPullAll(){
   const out={};
   for(const t of CLOUD_TABLES)out[t]=await cloudGetRows(t);
@@ -1294,6 +1354,9 @@ function openCloudModal(){
       '</div>'+
       '<p class="kv-note mt10">自动同步：修改数据约 3 秒后自动合并到云端，删除操作也会同步到其他设备。冲突时以「最后修改」的一方为准，建议同一时间只在一台设备上编辑。</p>';
   }
+  body+='<div class="divider"></div>'+
+    '<p class="kv-note">🛠 若同步报「403 / 没有访问权限 / 表不存在」：在 Supabase 左侧 <b>SQL Editor</b> 运行一次修复脚本（建表 + 授权 + 行级安全），运行后回到这里点「退出登录 → 重新登录」即可。脚本可重复运行，<b>不会删除任何数据</b>。</p>'+
+    '<div class="pill-row"><button class="btn btn-outline" id="cl-copy-sql">📋 复制《建表与授权修复 SQL》</button></div>';
   $('#modal-box').innerHTML=
     '<div class="modal-h"><div class="title">☁️ 云同步设置</div><div class="spacer"></div><button class="modal-x" data-close>✕</button></div>'+
     '<div class="modal-b">'+body+
@@ -1303,6 +1366,7 @@ function openCloudModal(){
       :'<button class="btn btn-primary" id="cl-save">保存配置</button>')+
     '</div></div>';
   showModal();
+  const cq=$('#cl-copy-sql'); if(cq)cq.onclick=copyCloudSQL;
   if(!Cloud.configured){
     $('#cl-save').onclick=()=>{
       const rawU=$('#cl-url').value.trim().replace(/\/+$/,'');
