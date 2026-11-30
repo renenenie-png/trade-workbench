@@ -461,6 +461,8 @@ mark.hl{background:#fff3bf;color:#92400e;padding:0 2px;border-radius:3px}
 .tw-ic{cursor:pointer;border:none;background:none;font-size:13px;padding:2px}
 #todo-fab{position:fixed;right:22px;bottom:22px;width:54px;height:54px;border-radius:50%;background:#2563eb;color:#fff;border:none;font-size:22px;cursor:pointer;box-shadow:0 8px 24px rgba(37,99,235,.45);z-index:899;display:none}
 #todo-fab .bdg{position:absolute;top:-4px;right:-4px;background:#e11d48;color:#fff;border-radius:10px;font-size:11px;padding:1px 6px;font-weight:700}
+/* 按用户要求停用右下角悬浮待办面板；待办数据仍保留在「工作list」页面 */
+#todo-widget,#todo-fab{display:none!important}
 /* ===== 国家中英文搜索下拉 ===== */
 .cw{position:relative}
 .cw-list{display:none;position:absolute;top:100%;left:0;right:0;max-height:210px;overflow-y:auto;background:#fff;border:1px solid #dbe3ee;border-radius:8px;z-index:300;box-shadow:0 8px 24px rgba(0,0,0,.14)}
@@ -1821,6 +1823,7 @@ function twMin(min){
 }
 let twRzT=null;
 function initTodoWidget(){
+  return; /* 已停用右下角悬浮待办面板；待办功能保留在「工作list」页面 */
   const boot=()=>{
     renderTodoWidget();
     const inp=document.getElementById('tw-input');
