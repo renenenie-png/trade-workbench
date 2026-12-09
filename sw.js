@@ -1,5 +1,5 @@
 /* 外贸客户跟进工作台 - Service Worker（网络优先，离线回退） */
-const CACHE = 'trade-crm-v1';
+const CACHE = 'trade-crm-v2';
 const ASSETS = ['./', './index.html', './manifest.json', './icons/icon-192.png', './icons/icon-512.png'];
 
 self.addEventListener('install', (e) => {
