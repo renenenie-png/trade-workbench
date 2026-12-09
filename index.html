@@ -2415,6 +2415,7 @@ function taskNextDateFrom(t,fromDate){
   return'';
 }
 /* 循环任务补生成：同一循环组最新实例的日期早于今天时，自动补出缺失的实例直到覆盖今天。
+   幂等保护：同组同一天已存在实例就跳过，多设备/多次打开/多标签页都不会重复生成。
    今天完成今天的任务不会提前生成明天——明天到了自然会出现明天的任务。
    没有填 dueAt 的循环任务，用 createdAt 作锚点，避免永远不生成。 */
 function ensureTaskInstances(){
@@ -2423,20 +2424,63 @@ function ensureTaskInstances(){
   DB.tasks.forEach(x=>{if(x.rptType&&x.rptType!=='none'){(groups[x.rptGroup||x.id]=groups[x.rptGroup||x.id]||[]).push(x);}});
   Object.keys(groups).forEach(g=>{
     const list=groups[g];
+    const exist={};list.forEach(x=>{if(x.dueAt)exist[x.dueAt]=true;});
     const maxDue=list.reduce((m,x)=>x.dueAt&&x.dueAt>m?x.dueAt:m,'');
     const anchor=maxDue||(list[0].createdAt||todayStr());
-    if(anchor<t){
-      const base=list[0];
-      let cur=taskNextDateFrom(base,anchor);
-      let guard=0;
-      while(cur&&cur<=t&&guard++<400){
+    if(anchor>=t)return;
+    const base=list[0];
+    let cur=taskNextDateFrom(base,anchor);
+    let guard=0;
+    while(cur&&cur<=t&&guard++<400){
+      if(!exist[cur]){ /* 该日期已有实例 → 跳过，保证幂等 */
         DB.tasks.push({id:uid(),status:'pending',createdAt:todayStr(),title:base.title,desc:base.desc,category:base.category,priority:base.priority,dueAt:cur,dueTime:base.dueTime,rptType:base.rptType,rptWday:base.rptWday,rptMday:base.rptMday,rptGroup:base.rptGroup||base.id,updatedAt:new Date().toISOString()});
+        exist[cur]=true;
         changed=true;
-        cur=taskNextDateFrom(base,cur);
       }
+      cur=taskNextDateFrom(base,cur);
     }
   });
   if(changed)saveDB();
+}
+/* 清理历史重复：早期版本/多设备补生成会把同一个循环任务拆成多个组，并留下「同一天多条」的多余实例。
+   处理方式：按「标题 + 重复规则 + 分类 + 描述」识别同一任务模板，先统一循环组(rptGroup)，
+   再让每个日期只保留一条（已完成 > 最近更新 > 最早创建）。非循环、内容不同的任务一律不动。 */
+function dedupeTaskInstances(){
+  const isRpt=t=>!!(t.rptType&&t.rptType!=='none');
+  const tmplKey=t=>[t.title||'',t.rptType||'',t.rptWday||'',t.rptMday||'',t.category||'',t.desc||'',t.priority||'',t.dueTime||''].join('\u0001');
+  const sorter=(a,b)=>{
+    const ad=a.status==='done'?1:0,bd=b.status==='done'?1:0;
+    if(ad!==bd)return bd-ad;
+    const au=new Date(a.updatedAt||a.doneAt||0).getTime()||0;
+    const bu=new Date(b.updatedAt||b.doneAt||0).getTime()||0;
+    if(au!==bu)return bu-au;
+    return String(a.createdAt||'').localeCompare(String(b.createdAt||''));
+  };
+  const tmpl={};
+  DB.tasks.forEach(t=>{if(isRpt(t)){(tmpl[tmplKey(t)]=tmpl[tmplKey(t)]||[]).push(t);}});
+  const drop=new Set();let regrouped=0;
+  Object.keys(tmpl).forEach(k=>{
+    const list=tmpl[k];
+    if(!list.length)return;
+    const master=list.slice().sort(sorter)[0];
+    const gid=master.rptGroup||master.id;
+    /* 统一循环组：同模板的历史分裂组合并，否则删掉今日重复后另一个组又会补生成一条 */
+    list.forEach(t=>{if(t.rptGroup!==gid){t.rptGroup=gid;regrouped++;}});
+    const byDate={};
+    list.forEach(t=>{if(t.dueAt)(byDate[t.dueAt]=byDate[t.dueAt]||[]).push(t);});
+    Object.keys(byDate).forEach(d=>{
+      const arr=byDate[d];
+      if(arr.length<2)return;
+      const keep=arr.slice().sort(sorter)[0];
+      arr.forEach(t=>{if(t.id!==keep.id)drop.add(t.id);});
+    });
+  });
+  if(drop.size||regrouped){
+    if(drop.size)DB.tasks=DB.tasks.filter(t=>!drop.has(t.id));
+    drop.forEach(id=>{try{tombAdd('tasks',id);}catch(e){}});
+    saveDB();
+  }
+  return drop.size;
 }
 function taskOverdue(t){return t.status==='pending'&&t.dueAt&&(t.dueAt+(t.dueTime||' 23:59'))<(todayStr()+' 23:59')&&t.dueAt<todayStr();}
 function taskDueToday(t){return t.status==='pending'&&t.dueAt===todayStr();}
@@ -2578,7 +2622,13 @@ function saveTask(id){
   saveDB();hideModal();toast(id?'事项已更新':'事项已创建');
   renderCurrent();updateBadges();
 }
+const _tkLock={};
+/* 勾选/取消勾选：500ms 冷却，忽略同一任务的重复触发（双击 / 触摸回放 / 卡顿后补点），
+   避免「勾上又被点回去」的错觉。不同任务互不影响。 */
 function toggleTask(id){
+  const now=Date.now();
+  if(_tkLock[id]&&now<_tkLock[id])return;
+  _tkLock[id]=now+500;
   const t=DB.tasks.find(x=>x.id===id);
   if(!t)return;
   const isRpt=!!(t.rptType&&t.rptType!=='none');
@@ -3662,10 +3712,20 @@ function init(){
   $('#d-btn-order').addEventListener('click',()=>{if(state.selectedCustomer)openOrderModal(null,state.selectedCustomer);});
   document.addEventListener('keydown',e=>{if(e.key==='Escape'){closeDrawer();hideModal();}});
   $('#btn-cloud').addEventListener('click',openCloudModal);
+  backupDB(); /* 先备份清理前的完整数据，再去重，万一需要回溯还有底稿 */
+  dedupeTaskInstances(); /* 清理历史重复实例，再补生成 */
   ensureTaskInstances();
   renderCurrent();updateBadges();
   checkReminders();
-  backupDB();
+  /* 多标签页防覆盖：其他标签页写入后本页同步刷新，避免旧页面用旧数据把勾选状态盖回去 */
+  window.addEventListener('storage',e=>{
+    if(e.key!==DB_KEY||!e.newValue)return;
+    try{
+      const d=JSON.parse(e.newValue);
+      if(!d||!Array.isArray(d.customers))return;
+      DB=d;renderCurrent();updateBadges();
+    }catch(err){}
+  });
   cloudInit();
 }
 init();
